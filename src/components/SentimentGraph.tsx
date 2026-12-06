@@ -14,6 +14,7 @@ import {
 } from 'recharts'
 import type { SentimentDataPoint, PeakLowMoment } from '@/lib/types'
 import { buildTimeAxis, originFadeOffset } from '@/lib/time-axis'
+import GraphEstimateNote from './GraphEstimateNote'
 
 // ── Types ───────────────────────────────────────────────
 
@@ -1131,6 +1132,7 @@ export default function SentimentGraph({
             )}
           </div>
         </div>
+        {showCritics && <GraphEstimateNote />}
       </div>
 
       {/* Summary Section */}
