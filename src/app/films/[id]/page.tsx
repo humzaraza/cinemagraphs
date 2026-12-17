@@ -1,7 +1,5 @@
 import { prisma } from '@/lib/prisma'
 import { notFound } from 'next/navigation'
-
-export const dynamic = 'force-dynamic'
 import Image from 'next/image'
 import Link from 'next/link'
 import { tmdbImageUrl, formatRuntime, formatDate } from '@/lib/utils'
@@ -15,22 +13,36 @@ import AddToListDropdown from '@/components/AddToListDropdown'
 import FilmCommunityTabs from '@/components/FilmCommunityTabs'
 import { ErrorBoundary } from '@/components/ErrorBoundary'
 import { FilmFullCast } from '@/components/FilmFullCast'
-import SimilarFilmsSection from '@/components/SimilarFilmsSection'
+import SimilarFilmsWithViewerState from '@/components/SimilarFilmsWithViewerState'
 import type { SimilarFilmCardProps } from '@/components/SimilarFilmCard'
 import { getFilmDisplayState } from '@/lib/film-display-state'
-import { getMobileOrServerSession } from '@/lib/mobile-auth'
-import {
-  getFilmReviewsPage,
-  getUserReviewForFilm,
-  getFilmAudienceData,
-  getWatchlistStatus,
-} from '@/lib/film-detail'
-import { cachedQuery, KEYS, TTL } from '@/lib/cache'
+import { getFilmReviewsPage, getFilmAudienceData } from '@/lib/film-detail'
 import { userReviewScore } from '@/lib/user-review-score'
 import type { UserReviewSectionInitialData } from '@/components/UserReviewSection'
 import type { CastMember, PeakLowMoment, SentimentDataPoint } from '@/lib/types'
 
 const SIMILAR_FILMS_LIMIT = 8
+
+// Cache film pages with ISR so repeat visits and crawlers are served from the
+// CDN instead of running a function per request. The page is viewer-agnostic:
+// the viewer's own review, watchlist state and "Reviewed" badges on similar
+// films load on the client after hydration. invalidateFilmCache also calls
+// revalidatePath for this route, so a new review or a regenerated graph shows
+// at once; the interval below only bounds staleness for changes that skip it
+// (for example live-reaction audience data, or scripts run outside Next).
+export const revalidate = 600
+
+// Next 16 only engages runtime ISR for on-demand dynamic params when the route
+// returns an empty array from generateStaticParams. Without it the revalidate
+// above is inert and every /films/<id> renders dynamically. Empty array =
+// prerender nothing at build, render each film on first visit, then cache.
+export async function generateStaticParams() {
+  return []
+}
+
+// Reads here go straight to Postgres, not through cachedQuery: the Upstash
+// client issues fetch with cache: 'no-store', which would opt this route back
+// into dynamic rendering. The ISR cache replaces that Redis layer.
 
 const CREW_ROLE_LABELS: Record<string, string> = {
   CINEMATOGRAPHER: 'Cinematography',
@@ -49,72 +61,61 @@ export default async function FilmPage({
 }) {
   const { id } = await params
 
-  // Public detail-page reads are cached per film id (TTL.FILM_DETAIL).
-  // invalidateFilmCache clears all of these keys, so admin sentiment
-  // regeneration and newly posted reviews appear without waiting for the TTL.
-  const [filmRaw, userReviews, similarRaw, session, reviewsPublic] = await Promise.all([
-    cachedQuery(KEYS.filmDetailCore(id), TTL.FILM_DETAIL, () =>
-      prisma.film.findUnique({
-        where: { id },
-        include: {
-          sentimentGraph: true,
-          filmBeats: true,
-          filmPersons: {
-            include: {
-              person: {
-                select: { name: true, slug: true, profilePath: true },
-              },
-            },
-            orderBy: { order: 'asc' },
-          },
-        },
-      }),
-    ),
-    cachedQuery(KEYS.filmDetailJsonLd(id), TTL.FILM_DETAIL, () =>
-      prisma.userReview.findMany({
-        where: { filmId: id, status: 'approved' },
-        select: {
-          overallRating: true,
-          beatRatings: true,
-          combinedText: true,
-          createdAt: true,
-          user: { select: { name: true } },
-        },
-        orderBy: { createdAt: 'desc' },
-        take: 50,
-      }),
-    ),
-    cachedQuery(KEYS.filmDetailSimilar(id), TTL.FILM_DETAIL, () =>
-      prisma.similarFilm.findMany({
-        where: { filmId: id },
-        orderBy: { similarityScore: 'desc' },
-        take: SIMILAR_FILMS_LIMIT,
-        include: {
-          similar: {
-            select: {
-              id: true,
-              title: true,
-              releaseDate: true,
-              posterUrl: true,
-              sentimentGraph: { select: { overallScore: true } },
+  // Public reads only. Nothing here may depend on the viewer.
+  const [filmRaw, userReviews, similarRaw, reviewsPublic] = await Promise.all([
+    prisma.film.findUnique({
+      where: { id },
+      include: {
+        sentimentGraph: true,
+        filmBeats: true,
+        filmPersons: {
+          include: {
+            person: {
+              select: { name: true, slug: true, profilePath: true },
             },
           },
+          orderBy: { order: 'asc' },
         },
-      }),
-    ),
-    getMobileOrServerSession().catch(() => null),
+      },
+    }),
+    prisma.userReview.findMany({
+      where: { filmId: id, status: 'approved' },
+      select: {
+        overallRating: true,
+        beatRatings: true,
+        combinedText: true,
+        createdAt: true,
+        user: { select: { name: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 50,
+    }),
+    prisma.similarFilm.findMany({
+      where: { filmId: id },
+      orderBy: { similarityScore: 'desc' },
+      take: SIMILAR_FILMS_LIMIT,
+      include: {
+        similar: {
+          select: {
+            id: true,
+            title: true,
+            releaseDate: true,
+            posterUrl: true,
+            sentimentGraph: { select: { overallScore: true } },
+          },
+        },
+      },
+    }),
     // Page-1 reviews + community summary: public data, server-rendered so
     // UserReviewSection can skip its on-mount fetch.
-    cachedQuery(KEYS.filmDetailReviews(id), TTL.FILM_DETAIL, () => getFilmReviewsPage(id)),
+    getFilmReviewsPage(id),
   ])
 
   if (!filmRaw) notFound()
 
-  // cachedQuery round-trips through Redis JSON, so on a cache hit Date
-  // fields arrive as ISO strings. Revive the dates the render path needs:
-  // releaseDate (display-state comparison + toISOString) and the graph's
-  // generatedAt (toISOString). Similar films and the JSON-LD reviews are
-  // handled at their use sites with new Date().
+  // Normalise the dates the render path needs to Date objects. Reads are
+  // direct Prisma now, so these are already Dates; kept defensive so the
+  // render never breaks if a cached layer is reintroduced.
   const film = {
     ...filmRaw,
     releaseDate: filmRaw.releaseDate ? new Date(filmRaw.releaseDate) : null,
@@ -129,31 +130,12 @@ export default async function FilmPage({
     film.sentimentGraph?.reviewCount ?? 0,
   )
 
-  const similarIds = similarRaw.map((row) => row.similar.id)
-  const viewerId = session?.user?.id ?? null
-
-  // Second fetch phase. audienceData and trailerKey are public and cached;
-  // audienceData only when the sentiment graph will actually render. myReview,
-  // the watchlist boolean and the viewer's reviewed-similar set are per-user,
-  // so they stay direct and uncached.
-  const [audienceData, myReview, inWatchlist, reviewedRows, trailerKey] = await Promise.all([
-    displayState.kind === 'graph'
-      ? cachedQuery(KEYS.filmDetailAudience(id), TTL.FILM_DETAIL, () => getFilmAudienceData(id))
-      : Promise.resolve(null),
-    viewerId ? getUserReviewForFilm(id, viewerId) : Promise.resolve(null),
-    viewerId ? getWatchlistStatus(id, viewerId) : Promise.resolve(false),
-    viewerId && similarIds.length > 0
-      ? prisma.userReview.findMany({
-          where: { userId: viewerId, filmId: { in: similarIds } },
-          select: { filmId: true },
-        })
-      : Promise.resolve<{ filmId: string }[]>([]),
-    cachedQuery(KEYS.filmTrailerKey(id), TTL.FILM_DETAIL, () => getMovieTrailerKey(film.tmdbId)),
+  // Second fetch phase, public only. audienceData only when the sentiment
+  // graph will actually render.
+  const [audienceData, trailerKey] = await Promise.all([
+    displayState.kind === 'graph' ? getFilmAudienceData(id) : Promise.resolve(null),
+    getMovieTrailerKey(film.tmdbId),
   ])
-
-  // userHasReviewed mirrors the /api/films/[id] route: any UserReview row
-  // for (user, similar film) counts, regardless of moderation status.
-  const reviewedSet = new Set(reviewedRows.map((r) => r.filmId))
 
   const similarFilms: SimilarFilmCardProps[] = similarRaw.map((row) => {
     const date = row.similar.releaseDate
@@ -165,19 +147,21 @@ export default async function FilmPage({
       year,
       posterUrl: row.similar.posterUrl,
       score: row.similar.sentimentGraph?.overallScore ?? null,
-      userHasReviewed: reviewedSet.has(row.similar.id),
+      // Filled in per viewer on the client by SimilarFilmsWithViewerState.
+      userHasReviewed: false,
     }
   })
 
   // Server to Client boundary: JSON-normalize (Date to ISO string, drop
-  // undefined) so this prop is byte-identical to what UserReviewSection
-  // would otherwise fetch from /api/films/[id]/reviews.
+  // undefined) so this prop matches what UserReviewSection would otherwise
+  // fetch from /api/films/[id]/reviews. myReview is left out on purpose: the
+  // cached page is shared by every visitor, so UserReviewSection fetches the
+  // viewer's own review on the client.
   const reviewsInitialData: UserReviewSectionInitialData = JSON.parse(
     JSON.stringify({
       reviews: reviewsPublic.reviews,
       summary: reviewsPublic.summary,
       totalPages: reviewsPublic.totalPages,
-      myReview,
     }),
   )
 
@@ -400,7 +384,6 @@ export default async function FilmPage({
                 filmId={film.id}
                 size="md"
                 className="inline-flex items-center justify-center border border-cinema-gold/30 text-cinema-gold px-3.5 py-2.5 rounded-lg hover:bg-cinema-gold/10 hover:border-cinema-gold transition-colors"
-                initialInWatchlist={viewerId ? inWatchlist : undefined}
               />
               <AddToListDropdown filmId={film.id} />
             </div>
@@ -526,7 +509,7 @@ export default async function FilmPage({
         </div>
 
         {/* Similar films */}
-        <SimilarFilmsSection films={similarFilms} />
+        <SimilarFilmsWithViewerState films={similarFilms} />
 
         {/* Bottom spacer */}
         <div className="pb-12" />

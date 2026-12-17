@@ -7,9 +7,12 @@ import { PersonBio } from '@/components/PersonBio'
 import { CompositeArcGraph } from '@/components/CompositeArcGraph'
 import { PersonFilmography } from '@/components/PersonFilmography'
 
-// Cache person pages with ISR; 3600s matches TTL.PERSON. Repeat visits and
-// crawler hits then serve cached HTML instead of re-querying Neon every time.
-export const revalidate = 3600
+// Cache person pages with ISR. Repeat visits and crawler hits then serve
+// cached HTML instead of re-querying Neon every time. A day, not an hour:
+// filmographies and scores change at most once a day (nightly import and
+// score crons), and scrapers that re-crawl every few hours were forcing a
+// fresh render of every person page each time the hourly window lapsed.
+export const revalidate = 86400
 
 // Next 16 only engages runtime ISR for on-demand dynamic params when the route
 // returns an empty array from generateStaticParams (or sets dynamic = 'force-static').
