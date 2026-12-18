@@ -163,7 +163,10 @@ export interface UserReviewSectionInitialData {
   reviews: ReviewData[]
   summary: Summary
   totalPages: number
-  myReview: ExistingReview | null
+  // undefined = the server did not resolve the viewer (the film page is ISR
+  // cached and viewer-agnostic), so the viewer's own review is fetched on the
+  // client after hydration. null = resolved, and the viewer has no review.
+  myReview?: ExistingReview | null
 }
 
 export default function UserReviewSection({
@@ -244,6 +247,24 @@ export default function UserReviewSection({
     // eslint-disable-next-line react-hooks/set-state-in-effect -- TODO(lint): fetch-on-mount pattern; revisit when migrating to Suspense or React Query
     fetchReviews(1)
   }, [fetchReviews, initialData])
+
+  // The cached film page ships public reviews only. For a signed-in viewer,
+  // look up their own review (the reviews route returns it as myReview).
+  const viewerId = session?.user?.id ?? null
+  const myReviewResolved = initialData?.myReview !== undefined
+  useEffect(() => {
+    if (!initialData || myReviewResolved || !viewerId) return
+    let cancelled = false
+    fetch(`/api/films/${filmId}/reviews?page=1`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!cancelled && data?.myReview) setMyReview(data.myReview)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [filmId, initialData, myReviewResolved, viewerId])
 
   function startEditing() {
     if (!myReview) return

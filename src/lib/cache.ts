@@ -1,3 +1,4 @@
+import { revalidatePath } from 'next/cache'
 import { redis, REDIS_AVAILABLE } from './redis'
 import { logger } from './logger'
 
@@ -145,6 +146,15 @@ export async function invalidateFilmCache(filmId: string): Promise<void> {
     KEYS.filmDetailSimilar(filmId),
     KEYS.filmTrailerKey(filmId),
   )
+  // The /films/[id] page is ISR cached; drop its cached HTML too so the
+  // change shows on the next visit. revalidatePath throws outside a Next
+  // request (standalone scripts under scripts/), where the page's
+  // revalidate interval bounds staleness instead.
+  try {
+    revalidatePath(`/films/${filmId}`)
+  } catch {
+    // not in a Next request context
+  }
   cacheLogger.info({ filmId }, 'invalidated film cache')
 }
 
